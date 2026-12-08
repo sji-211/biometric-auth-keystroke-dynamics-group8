@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Keystroke Dynamics Demo</title>
+<style>
+:root{--bg:#F3F6F9;--ink:#0B1F33;--mute:#5C7A99;--teal:#0FA3B1;--ok:#2E9E6B;--bad:#D64545;--line:#DCE5EC}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,"Segoe UI",Arial,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:980px;margin:0 auto;padding:24px 16px}
+h1{font-size:26px;margin:0}h2{font-size:18px;margin:0 0 10px}
+.sub{color:var(--mute);margin:2px 0 18px}
+.grid{display:grid;gap:16px;grid-template-columns:1fr 1fr;margin-bottom:16px}
+@media(max-width:760px){.grid{grid-template-columns:1fr}}
+.card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+.grid .card{margin-bottom:0}
+.phrase{font:600 20px ui-monospace,Consolas,monospace;background:var(--bg);border-radius:6px;padding:8px 10px;margin:8px 0}
+input[type=text]{width:100%;padding:10px;font:inherit;border:1px solid var(--line);border-radius:6px;margin-bottom:8px}
+input:focus-visible,select:focus-visible,button:focus-visible{outline:3px solid var(--teal);outline-offset:1px}
+button{font:inherit;padding:8px 14px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);cursor:pointer}
+select{width:100%;padding:10px;font:inherit;border:1px solid var(--line);border-radius:6px;margin-bottom:8px;background:#fff}
+.msg{color:var(--mute);min-height:1.5em;margin:4px 0}
+.result{font-size:34px;font-weight:700;margin:6px 0 0;min-height:48px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}
+canvas{width:100%;height:auto;display:block}
+ul{margin:8px 0 0;padding-left:18px;color:var(--mute)}
+.row{display:flex;gap:16px;flex-wrap:wrap;align-items:center}
+</style>
+</head>
+<body>
+<main>
+<h1>Keystroke Dynamics Demo</h1>
+<p class="sub">CYSE 304 · 1:1 verification · users stored in a database</p>
+
+<div class="grid">
+  <section class="card">
+    <h2>Step 1: Enroll a new user</h2>
+    <input type="text" id="name" placeholder="User name" aria-label="User name" autocomplete="off">
+    <div class="phrase" id="phrase"></div>
+    <input type="text" id="enrollBox" placeholder="Type the phrase here, press Enter" aria-label="Enrollment typing box" autocomplete="off">
+    <div class="msg" id="enrollMsg" aria-live="polite"></div>
+  </section>
+
+  <section class="card">
+    <h2>Step 2: Verify</h2>
+    <select id="who" aria-label="Choose your name"></select>
+    <input type="text" id="verifyBox" placeholder="Type the phrase here, press Enter" aria-label="Verification typing box" autocomplete="off">
+    <div class="result" id="result" aria-live="polite"></div>
+    <div class="msg" id="detail"></div>
+    <button id="wipe">Delete selected user</button>
+  </section>
+</div>
+
+<section class="card">
+  <h2>Strictness (threshold)</h2>
+  <div class="row">
+    <input type="range" id="T" min="1" max="2.5" step="0.05" value="1.3" aria-label="Tolerance">
+    <span>Tolerance <b id="Tval">1.30</b> (lower = stricter)</span>
+  </div>
+  <div class="msg">Move it after an attempt: the same attempt can flip between ACCEPT and REJECT.</div>
+</section>
+
+<section class="card">
+  <h2>Template vs last attempt (ms)</h2>
+  <canvas id="chart" width="920" height="260" role="img" aria-label="Chart comparing the last typing attempt with the stored template"></canvas>
+  <div class="msg">Shaded band = enrolled user's mean ± standard deviation. Line = last attempt.</div>
+</section>
+
+<section class="card">
+  <h2>Attempt log</h2>
+  <ul id="log"></ul>
+</section>
+</main>
+
+<script>
+const PHRASE = "my secure passphrase"; // fixed phrase
+const N_ENROLL = 12;                   // samples needed to enroll (must match server.py)
+const $ = id => document.getElementById(id);
+$("phrase").textContent = PHRASE;
+const esc = t => t.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+// ---------- talk to the Python server (SQLite database) ----------
+async function api(path, body) {
+  let r;
+  try {
+    r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : undefined);
+  } catch (e) { throw new Error("Cannot reach the server. Run: python server.py"); }
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error || "Server error");
+  return d;
+}
+
+// ---------- 1. capture: keydown/keyup timestamps -> feature vector ----------
+function capture(box, onDone) {
+  let downs = [], pending = {}, bad = false;
+  const reset = () => { downs = []; pending = {}; bad = false; box.value = ""; };
+  box.addEventListener("paste", e => e.preventDefault());
+  box.addEventListener("keydown", e => {
+    if (e.repeat) return;
+    if (e.key === "Enter") { e.preventDefault(); finish(); return; }
+    if (e.key === "Backspace" || e.key === "Delete") { bad = true; return; }
+    if (e.key.length !== 1) return;               // ignore Shift, Ctrl, ...
+    const k = { down: performance.now(), up: null };
+    downs.push(k); pending[e.code] = k;
+  });
+  box.addEventListener("keyup", e => {
+    const k = pending[e.code];
+    if (k) { k.up = performance.now(); delete pending[e.code]; }
+  });
+  function finish() {
+    if (bad || box.value !== PHRASE || downs.length !== PHRASE.length || downs.some(k => k.up === null)) {
+      reset(); onDone(null, "Typo or correction detected. Type the phrase again without fixing mistakes.");
+      return;
+    }
+    const dwell = downs.map(k => k.up - k.down);                          // how long each key is held
+    const flight = downs.slice(1).map((k, i) => k.down - downs[i].up);    // gap: release -> next press
+    reset(); onDone([...dwell, ...flight]);                               // 20 + 19 = 39 numbers
+  }
+}
+
+// ---------- enrollment: 12 samples, then saved in the database ----------
+const say = m => { $("enrollMsg").textContent = m; };
+let draft = { name: "", samples: [] };
+capture($("enrollBox"), async (vec, err) => {
+  if (err) return say(err);
+  const name = $("name").value.trim();
+  if (!name) return say("Enter a user name first.");
+  if (draft.name !== name) draft = { name, samples: [] };
+  draft.samples.push(vec);
+  if (draft.samples.length < N_ENROLL) return say("Sample " + draft.samples.length + " of " + N_ENROLL + " captured.");
+  try {
+    await api("/api/enroll", { name, samples: draft.samples });
+    say(name + " is enrolled and saved in the database.");
+    await loadUsers(name);
+  } catch (e) { say(e.message); }
+  draft = { name: "", samples: [] };
+});
+
+// ---------- verification (1:1: the chosen name is the claimed identity) ----------
+let log = [], last = null;
+const T = () => parseFloat($("T").value);
+capture($("verifyBox"), async (vec, err) => {
+  if (err) { $("detail").textContent = err; return; }
+  const name = $("who").value;
+  if (!name) { $("detail").textContent = "Enroll a user first (Step 1)."; return; }
+  try {
+    const r = await api("/api/verify", { name, vector: vec });   // the server computes the score
+    last = { vec, name, s: r.score, mean: r.mean, std: r.std };
+    log.unshift(last);
+    render();
+  } catch (e) { $("detail").textContent = e.message; }
+});
+
+function render() {
+  $("Tval").textContent = T().toFixed(2);
+  if (last) {
+    const ok = last.s <= T();                       // the decision
+    $("result").textContent = ok ? "ACCEPT" : "REJECT";
+    $("result").className = "result " + (ok ? "ok" : "bad");
+    $("detail").textContent = "Claimed user: " + last.name + " | score " + last.s.toFixed(2) + " vs tolerance " + T().toFixed(2);
+    draw(last.vec, last, ok);
+  }
+  $("log").innerHTML = log.slice(0, 8).map((e, i) =>
+    "<li>Attempt " + (log.length - i) + " as " + esc(e.name) + ": score " + e.s.toFixed(2) + " → " + (e.s <= T() ? "accepted" : "rejected") + "</li>").join("");
+}
+$("T").addEventListener("input", render);
+
+// ---------- chart ----------
+function draw(vec, t, ok) {
+  const c = $("chart"), g = c.getContext("2d"), W = c.width, H = c.height, P = 36, n = vec.length;
+  g.clearRect(0, 0, W, H);
+  const lo = Math.min(...vec, ...t.mean.map((m, i) => m - t.std[i]));
+  const hi = Math.max(...vec, ...t.mean.map((m, i) => m + t.std[i]));
+  const X = i => P + i * (W - 2 * P) / (n - 1), Y = v => H - P - (v - lo) / (hi - lo) * (H - 2 * P);
+  g.fillStyle = "rgba(15,163,177,.2)"; g.beginPath();
+  t.mean.forEach((m, i) => g[i ? "lineTo" : "moveTo"](X(i), Y(m + t.std[i])));
+  for (let i = n - 1; i >= 0; i--) g.lineTo(X(i), Y(t.mean[i] - t.std[i]));
+  g.closePath(); g.fill();
+  const line = (arr, col) => { g.strokeStyle = col; g.fillStyle = col; g.lineWidth = 2; g.beginPath();
+    arr.forEach((v, i) => g[i ? "lineTo" : "moveTo"](X(i), Y(v))); g.stroke();
+    arr.forEach((v, i) => { g.beginPath(); g.arc(X(i), Y(v), 3, 0, 7); g.fill(); }); };
+  line(t.mean, "#0FA3B1"); line(vec, ok ? "#2E9E6B" : "#D64545");
+  g.strokeStyle = "#5C7A99"; g.setLineDash([5, 5]); g.beginPath();
+  g.moveTo(X(PHRASE.length - 0.5), 8); g.lineTo(X(PHRASE.length - 0.5), H - P); g.stroke(); g.setLineDash([]);
+  g.fillStyle = "#5C7A99"; g.font = "14px system-ui";
+  g.fillText("Dwell times", P, 20); g.fillText("Flight times", X(PHRASE.length) + 6, 20);
+  g.fillText(Math.round(hi) + " ms", 2, 20); g.fillText(Math.round(lo) + " ms", 2, H - P);
+}
+
+// ---------- user list (dropdown) ----------
+async function loadUsers(pick) {
+  try {
+    const d = await api("/api/users");
+    $("who").innerHTML = d.users.length ? d.users.map(u => "<option>" + esc(u) + "</option>").join("") : "<option value=''>No users yet</option>";
+    if (pick) $("who").value = pick;
+  } catch (e) { $("detail").textContent = e.message; }
+}
+$("wipe").onclick = async () => {
+  const name = $("who").value;
+  if (!name || !confirm("Delete user " + name + " and all their data?")) return;
+  try { await api("/api/delete", { name }); log = []; last = null; $("result").textContent = ""; $("detail").textContent = name + " deleted."; await loadUsers(); render(); }
+  catch (e) { $("detail").textContent = e.message; }
+};
+loadUsers(); render();
+</script>
+</body>
+</html>
